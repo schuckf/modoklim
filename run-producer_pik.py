@@ -16,6 +16,7 @@
 # Copyright (C: Leibniz Centre for Agricultural Landscape Research (ZALF)
 
 from collections import defaultdict
+import csv
 from datetime import date, timedelta
 import json
 import numpy as np
@@ -57,6 +58,10 @@ DATA_GRID_SLOPE = "germany/slope_1000_25832_etrs89-utm32n.asc"
 DATA_GRID_LAND_USE = "germany/landuse_1000_31469_gk5.asc"
 DATA_GRID_SOIL = "germany/buek200-arable_1000_25832_etrs89-utm32n.asc"
 DATA_GRID_CROPS = "germany/crops-all2017-2019_1000_25832_etrs89-utm32n.asc"
+DATA_GRID_NUTS3 = "germany/nuts3-regions_1000_25832_etrs89-utm32n.asc" # same NUTS3 region raster as in the calibration (monica-cz_clim4cast)
+# FieldConditionModifier per NUTS3 region from the calibration (monica-cz_clim4cast make-regional-fcm_de.py);
+# used for every crop that has such a file, all other crops keep the value of crop.json
+TEMPLATE_PATH_REGIONAL_FCM = "regional_fcm_{crop_id}_de.csv"
 TEMPLATE_PATH_CLIMATE_CSV = "{gcm}/{rcm}/{scenario}/{ensmem}/{version}/row-{crow}/col-{ccol}.csv.gz"
 TEMPLATE_PATH_HARVEST = "{path_to_data_dir}/projects/monica-germany/ILR_SEED_HARVEST_doys_{crop_id}.csv"
 
@@ -171,6 +176,17 @@ def run_producer(server = {"server": None, "port": None}, shared_id = None):
     crop_grid = np.loadtxt(path_to_crop_grid, dtype=int, skiprows=6)
     print("read: ", path_to_crop_grid)
 
+    # nuts3 regions (region ids as in the calibration and in the regional FieldConditionModifier files)
+    path_to_nuts3_grid = paths["path-to-data-dir"] + DATA_GRID_NUTS3
+    nuts3_epsg_code = int(path_to_nuts3_grid.split("/")[-1].split("_")[2])
+    nuts3_crs = CRS.from_epsg(nuts3_epsg_code)
+    if nuts3_crs not in soil_crs_to_x_transformers:
+        soil_crs_to_x_transformers[nuts3_crs] = Transformer.from_crs(soil_crs, nuts3_crs)
+    nuts3_meta, _ = Mrunlib.read_header(path_to_nuts3_grid)
+    nuts3_grid = np.loadtxt(path_to_nuts3_grid, dtype=float, skiprows=6)
+    nuts3_interpolate = Mrunlib.create_ascii_grid_interpolator(nuts3_grid, nuts3_meta)
+    print("read: ", path_to_nuts3_grid)
+
     sent_env_count = 1
     start_time = time.perf_counter()
 
@@ -204,6 +220,14 @@ def run_producer(server = {"server": None, "port": None}, shared_id = None):
             path_harvest = TEMPLATE_PATH_HARVEST.format(path_to_data_dir=paths["path-to-data-dir"],  crop_id=crop_id_short)
             print("Couldn't read file:", path_harvest)
             continue
+
+        # read the FieldConditionModifier per NUTS3 region of the crop, if there is a file for it
+        regional_fcm = None
+        path_regional_fcm = TEMPLATE_PATH_REGIONAL_FCM.format(crop_id=crop_id_short)
+        if os.path.exists(path_regional_fcm):
+            with open(path_regional_fcm, newline="") as _:
+                regional_fcm = {int(row["region_id"]): float(row["FieldConditionModifier"]) for row in csv.DictReader(_)}
+            print("read regional FieldConditionModifier of", len(regional_fcm), "regions:", path_regional_fcm)
 
         # Load the ISIMIP3b climate grid mapping and create an interpolator
         # to map soil grid coordinates to ISIMIP3b climate rows and columns.
@@ -295,6 +319,15 @@ def run_producer(server = {"server": None, "port": None}, shared_id = None):
         # set shared id in template
         if config["shared_id"]:
             env_template["sharedId"] = config["shared_id"]
+
+        # species parameters of the crop (sowing workstep), to set the regional FieldConditionModifier per cell;
+        # the value in crop.json (national value) is used for cells whose region is not in the file
+        national_fcm = None
+        if regional_fcm:
+            sowing_ws = next(filter(lambda ws: ws["type"][-6:] == "Sowing", env_template["cropRotation"][0]["worksteps"]))
+            species_params = sowing_ws["crop"]["cropParams"]["species"]
+            national_fcm = species_params["FieldConditionModifier"]
+            print("national FieldConditionModifier (crop.json):", national_fcm)
 
         scols = int(soil_metadata["ncols"])
         srows = int(soil_metadata["nrows"])
@@ -522,6 +555,15 @@ def run_producer(server = {"server": None, "port": None}, shared_id = None):
                         clat, _ = isimip_cdict[(crow, ccol)]
                     env_template["params"]["siteParameters"]["Latitude"] = clat
 
+                # regional FieldConditionModifier (NUTS3 region of the cell, as in the calibration)
+                nuts3_region_id = None
+                if regional_fcm:
+                    if nuts3_crs not in tcoords:
+                        tcoords[nuts3_crs] = soil_crs_to_x_transformers[nuts3_crs].transform(sr, sh)
+                    n3r, n3h = tcoords[nuts3_crs]
+                    nuts3_region_id = int(nuts3_interpolate(n3r, n3h))
+                    species_params["FieldConditionModifier"] = regional_fcm.get(nuts3_region_id, national_fcm)
+
                 # if setup["CO2"]:
                 #     env_template["params"]["userEnvironmentParameters"]["AtmosphericCO2"] = float(setup["CO2"])
 
@@ -586,6 +628,7 @@ def run_producer(server = {"server": None, "port": None}, shared_id = None):
                     "env_id": sent_env_count,
                     "climate_pik_row": pik_row,
                     "climate_pik_col": pik_col,
+                    "nuts3_region_id": nuts3_region_id,
                     "nodata": False
                 }
 
